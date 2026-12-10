@@ -83,6 +83,15 @@ jobs:
             .projectId == $id and .target == "production" and .readyState == "READY"
             and (.gitSource.ref // .meta.githubCommitRef) == $branch
           ' <<< "$live" >/dev/null || fail "Il deployment attivo non corrisponde a Production sul branch previsto."
+          production_deployments=$(api_get "$VERCEL_TOKEN" "$vercel/v7/deployments" \
+            --data-urlencode "teamId=$team_id" --data-urlencode "projectId=$project_id" \
+            --data-urlencode "target=production" --data-urlencode "state=READY" \
+            --data-urlencode "branch=$branch" --data-urlencode "limit=100")
+          jq -e --arg live_id "$live_id" '
+            any(.deployments[]; .uid == $live_id and .target == "production"
+                and (.readyState // .state) == "READY")
+          ' <<< "$production_deployments" >/dev/null \
+            || fail "Il deployment attivo non compare tra i deploy Production Ready del branch configurato."
 
           env_response=$(api_get "$VERCEL_TOKEN" "$vercel/v10/projects/$project_id/env" \
             --data-urlencode "teamId=$team_id" --data-urlencode "decrypt=false")
