@@ -78,16 +78,6 @@ jobs:
           live_id=$(jq -er '.targets.production.id | select(type == "string" and startswith("dpl_"))' \
             <<< "$project") || fail "Vercel non ha indicato il deployment Production attivo."
 
-          production_deployments=$(api_get "$VERCEL_TOKEN" "$vercel/v7/deployments" \
-            --data-urlencode "teamId=$team_id" --data-urlencode "projectId=$project_id" \
-            --data-urlencode "target=production" --data-urlencode "state=READY" \
-            --data-urlencode "branch=$branch" --data-urlencode "limit=100")
-          jq -e --arg live_id "$live_id" '
-            any(.deployments[]; .uid == $live_id and .target == "production"
-                and (.readyState // .state) == "READY")
-          ' <<< "$production_deployments" >/dev/null \
-            || fail "Il deployment attivo non compare tra i deploy Production Ready del branch configurato."
-
           env_response=$(api_get "$VERCEL_TOKEN" "$vercel/v10/projects/$project_id/env" \
             --data-urlencode "teamId=$team_id" --data-urlencode "decrypt=false")
           matching_envs=$(jq -ce --arg key "$key" '
@@ -145,6 +135,13 @@ jobs:
               }
             | with_entries(select(.value != null))
           ' <<< "$old_robot") || fail "Il token non risulta gestito esclusivamente dal progetto Sanity pilota."
+
+          current_project=$(api_get "$VERCEL_TOKEN" "$vercel/v9/projects/$project_id" \
+            --data-urlencode "teamId=$team_id")
+          jq -e --arg id "$project_id" --arg branch "$branch" --arg live_id "$live_id" '
+            .id == $id and .link.productionBranch == $branch and .targets.production.id == $live_id
+          ' <<< "$current_project" >/dev/null \
+            || fail "La configurazione o il deployment Production è cambiato durante il controllo. Rilancia il piano."
 
           created=$(api_write POST "$SANITY_AUTH_TOKEN" "$robots_url" <<< "$robot_body") \
             || fail "Creazione Sanity non confermata. Controlla Sanity prima di riprovare."
