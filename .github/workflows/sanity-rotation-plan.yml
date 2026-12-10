@@ -1,0 +1,103 @@
+name: Piano rotazione Sanity su Vercel
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Controlla Vercel e Sanity in sola lettura
+        shell: bash
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          SANITY_AUTH_TOKEN: ${{ secrets.SANITY_AUTH_TOKEN }}
+          SANITY_ROTATION_TARGET: ${{ secrets.SANITY_ROTATION_TARGET }}
+        run: |
+          set -euo pipefail
+
+          : "${VERCEL_TOKEN:?Configura il secret VERCEL_TOKEN}"
+          : "${SANITY_AUTH_TOKEN:?Configura il secret SANITY_AUTH_TOKEN}"
+          : "${SANITY_ROTATION_TARGET:?Configura il secret SANITY_ROTATION_TARGET}"
+
+          fail() {
+            printf '%s\n' "$1" >&2
+            exit 1
+          }
+
+          config() {
+            jq -er --arg key "$1" \
+              '.[$key] | select(type == "string" and length > 0)' \
+              <<< "$SANITY_ROTATION_TARGET"
+          }
+
+          api_get() {
+            local token="$1"
+            shift
+            curl --fail --silent --show-error --max-time 25 \
+              --header "Authorization: Bearer $token" --get "$@"
+          }
+
+          project_id=$(config vercelProjectId)
+          team_id=$(config vercelTeamId)
+          key=$(config vercelKey)
+          branch=$(config productionBranch)
+          sanity_project=$(config sanityProjectId)
+          robot=$(config sanityRobot)
+
+          project=$(api_get "$VERCEL_TOKEN" \
+            "https://api.vercel.com/v9/projects/$project_id" \
+            --data-urlencode "teamId=$team_id")
+
+          jq -e --arg id "$project_id" --arg branch "$branch" \
+            '.id == $id and .link.productionBranch == $branch' \
+            <<< "$project" >/dev/null \
+            || fail "Il progetto o il branch di produzione non corrisponde."
+
+          matching_envs=$(jq -c --arg key "$key" '
+            [.env[]? | select(.key == $key and
+              (([.target] | flatten | index("production")) != null))]
+          ' <<< "$project")
+
+          jq -e 'length == 1 and (.[0] |
+            ([.target] | flatten) == ["production"] and
+            ((.customEnvironmentIds // []) | length) == 0 and
+            .configurationId == null)' <<< "$matching_envs" >/dev/null \
+            || fail "Serve una sola variabile del progetto dedicata a Production. Controlla anche la scheda Shared su Vercel."
+
+          deployments=$(api_get "$VERCEL_TOKEN" \
+            "https://api.vercel.com/v7/deployments" \
+            --data-urlencode "teamId=$team_id" \
+            --data-urlencode "projectId=$project_id" \
+            --data-urlencode "target=production" \
+            --data-urlencode "state=READY" \
+            --data-urlencode "branch=$branch")
+
+          jq -e 'any(.deployments[]; .readySubstate == "PROMOTED"
+            and (.uid | type == "string"))' <<< "$deployments" >/dev/null \
+            || fail "Nessun deployment Production promosso trovato sul branch previsto."
+
+          matches=0
+          cursor_args=()
+          while true; do
+            page=$(api_get "$SANITY_AUTH_TOKEN" \
+              "https://api.sanity.io/v2025-07-11/access/project/$sanity_project/robots" \
+              "${cursor_args[@]}")
+
+            count=$(jq --arg robot "$robot" '
+              [.data[] | select(.id == $robot or .tokenId == $robot or
+                .label == $robot)] | length
+            ' <<< "$page")
+            matches=$((matches + count))
+
+            cursor=$(jq -r '.nextCursor // empty' <<< "$page")
+            [[ -n "$cursor" ]] || break
+            cursor_args=(--data-urlencode "nextCursor=$cursor")
+          done
+
+          [[ "$matches" -eq 1 ]] || fail "Serve una corrispondenza univoca per il robot Sanity."
+          echo "Piano verificato. Variabile Production, deployment e robot Sanity individuati."
