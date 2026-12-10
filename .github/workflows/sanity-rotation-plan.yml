@@ -46,6 +46,22 @@ jobs:
               <<< "$SANITY_ROTATION_TARGET"
           }
 
+          shift_months() {
+            local year month day time target_month month_length
+            local -a month_days=(31 28 31 30 31 30 31 31 30 31 30 31)
+            IFS='-T' read -r year month day time <<< "$1"
+            target_month=$((10#$year * 12 + 10#$month - 1 + $2))
+            year=$((target_month / 12))
+            month=$((target_month % 12 + 1))
+            month_length=${month_days[month - 1]}
+            if ((month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))); then
+              month_length=29
+            fi
+            day=$((10#$day))
+            if ((day > month_length)); then day=$month_length; fi
+            printf '%04d-%02d-%02dT%s\n' "$year" "$month" "$day" "$time"
+          }
+
           api_get() {
             local token="$1"
             shift
@@ -65,7 +81,11 @@ jobs:
           key=$(config vercelKey)
           branch=$(config productionBranch)
           sanity_project=$(config sanityProjectId)
-          robot_ref=$(config sanityRobot)
+          rotation_time=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          previous_date=$(shift_months "$rotation_time" -3)
+          expires_at=$(shift_months "$rotation_time" 3)
+          new_label="sanity-key-${rotation_time:5:2}-${rotation_time:0:4}"
+          previous_label="sanity-key-${previous_date:5:2}-${previous_date:0:4}"
           vercel="https://api.vercel.com"
           robots_url="https://api.sanity.io/v2025-07-11/access/project/$sanity_project/robots"
 
@@ -105,36 +125,43 @@ jobs:
             [[ -n "$cursor" ]] || break
             cursor_args=(--data-urlencode "nextCursor=$cursor")
           done
-          old_robot=$(jq -ce --arg ref "$robot_ref" '
-            [.[] | select(.id == $ref or .tokenId == $ref or .label == $ref)]
-            | select(length == 1) | .[0]
-          ' <<< "$robots") || fail "Serve una corrispondenza univoca per il robot Sanity."
+          jq -e --arg label "$new_label" 'all(.[]; .label != $label)' <<< "$robots" >/dev/null \
+            || fail "Il token $new_label esiste già. Controlla Sanity e il deploy prima di riprovare."
 
-          echo "Piano verificato. Variabile Production, deployment attivo e robot Sanity individuati."
+          previous_robots=$(jq -ce --arg label "$previous_label" '
+            [.[] | select(.label == $label)]
+            | select(length <= 1)
+          ' <<< "$robots") \
+            || fail "Più token Sanity hanno il nome $previous_label."
+
+          if [[ "$previous_robots" == "[]" ]]; then
+            echo "Nessun token con il nome del trimestre precedente. Il nuovo token userà il ruolo Viewer."
+            robot_access=$(jq -nc --arg project "$sanity_project" '
+              {memberships: [{resourceType: "project", resourceId: $project, roleNames: ["viewer"]}]}
+            ')
+          else
+            robot_access=$(jq -ce --arg project "$sanity_project" '
+              .[0]
+              | select(.managedBy.resourceType == "project" and .managedBy.resourceId == $project)
+              | select((.memberships | length) > 0 and
+                  all(.memberships[]; .resourceType == "project" and .resourceId == $project
+                      and (.roleNames | length) > 0))
+              | {memberships: [.memberships[] | {resourceType, resourceId, roleNames}]}
+                + (if .networkPolicy == null then {}
+                   else {networkPolicy: {allowedSourceCidrs: .networkPolicy.allowedSourceCidrs}} end)
+            ' <<< "$previous_robots") \
+              || fail "Il token precedente non risulta gestito esclusivamente dal progetto Sanity configurato."
+          fi
+
+          robot_body=$(jq -ce --arg label "$new_label" --arg expires_at "$expires_at" '
+            . + {label: $label, expiresAt: $expires_at}
+          ' <<< "$robot_access")
+
+          printf 'Piano verificato. Nuovo token %s con scadenza %s.\n' "$new_label" "$expires_at"
           if [[ "$OPERAZIONE" == "plan" ]]; then
             exit 0
           fi
           [[ "$OPERAZIONE" == "apply" ]] || fail "Operazione sconosciuta."
-
-          old_id=$(jq -er '.id' <<< "$old_robot")
-          new_label="vercel-rotation-$old_id"
-          jq -e --arg label "$new_label" 'all(.[]; .label != $label)' <<< "$robots" >/dev/null \
-            || fail "Esiste già un token sostitutivo per questo robot. Controlla Sanity e il deploy prima di riprovare."
-
-          robot_body=$(jq -ce --arg label "$new_label" --arg project "$sanity_project" '
-            select(.managedBy.resourceType == "project" and .managedBy.resourceId == $project)
-            | select((.memberships | length) > 0 and
-                all(.memberships[]; .resourceType == "project" and .resourceId == $project
-                    and (.roleNames | length) > 0))
-            | {
-                label: $label,
-                memberships: [.memberships[] | {resourceType, resourceId, roleNames}],
-                expiresAt,
-                networkPolicy: (if .networkPolicy == null then null
-                                else {allowedSourceCidrs: .networkPolicy.allowedSourceCidrs} end)
-              }
-            | with_entries(select(.value != null))
-          ' <<< "$old_robot") || fail "Il token non risulta gestito esclusivamente dal progetto Sanity pilota."
 
           current_project=$(api_get "$VERCEL_TOKEN" "$vercel/v9/projects/$project_id" \
             --data-urlencode "teamId=$team_id")
@@ -148,7 +175,7 @@ jobs:
           new_token=$(jq -er '.token | select(type == "string" and length > 0)' <<< "$created") \
             || fail "Sanity non ha restituito il segreto atteso. Controlla il token creato prima di riprovare."
           printf '::add-mask::%s\n' "$new_token"
-          echo "Creato il token sostitutivo. Il precedente rimane valido."
+          printf 'Creato il token %s con scadenza %s.\n' "$new_label" "$expires_at"
 
           jq -n --arg value "$new_token" '{value: $value}' \
             | api_write PATCH "$VERCEL_TOKEN" "$vercel/v9/projects/$project_id/env/$env_id?teamId=$team_id" >/dev/null \
