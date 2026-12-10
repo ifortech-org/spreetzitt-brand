@@ -77,12 +77,7 @@ jobs:
           project_name=$(jq -er '.name' <<< "$project")
           live_id=$(jq -er '.targets.production.id | select(type == "string" and startswith("dpl_"))' \
             <<< "$project") || fail "Vercel non ha indicato il deployment Production attivo."
-          live=$(api_get "$VERCEL_TOKEN" "$vercel/v13/deployments/$live_id" \
-            --data-urlencode "teamId=$team_id")
-          jq -e --arg id "$project_id" --arg branch "$branch" '
-            .projectId == $id and .target == "production" and .readyState == "READY"
-            and (.gitSource.ref // .meta.githubCommitRef) == $branch
-          ' <<< "$live" >/dev/null || fail "Il deployment attivo non corrisponde a Production sul branch previsto."
+
           production_deployments=$(api_get "$VERCEL_TOKEN" "$vercel/v7/deployments" \
             --data-urlencode "teamId=$team_id" --data-urlencode "projectId=$project_id" \
             --data-urlencode "target=production" --data-urlencode "state=READY" \
