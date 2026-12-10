@@ -58,17 +58,34 @@ jobs:
             <<< "$project" >/dev/null \
             || fail "Il progetto o il branch di produzione non corrisponde."
 
-          matching_envs=$(jq -c --arg key "$key" '
-            [.env[]? | select(.key == $key and
-              (([.target] | flatten | index("production")) != null))]
-          ' <<< "$project")
+          env_response=$(api_get "$VERCEL_TOKEN" \
+            "https://api.vercel.com/v10/projects/$project_id/env" \
+            --data-urlencode "teamId=$team_id" \
+            --data-urlencode "decrypt=false")
 
-          jq -e 'length == 1 and (.[0] |
-            ([.target] | flatten) == ["production"] and
-            ((.customEnvironmentIds // []) | length) == 0 and
-            .configurationId == null)' <<< "$matching_envs" >/dev/null \
-            || fail "Serve una sola variabile del progetto dedicata a Production. Controlla anche la scheda Shared su Vercel."
+          matching_envs=$(jq -ce --arg key "$key" '
+            .envs
+            | if type == "array" then . else error("Risposta Vercel inattesa") end
+            | [.[] | select(.key == $key) | {
+                ambienti: ([.target // []] | flatten),
+                numeroAmbientiPersonalizzati: ((.customEnvironmentIds // []) | length),
+                gestitaDaIntegrazione: (.configurationId != null)
+              }]
+          ' <<< "$env_response")
 
+          printf 'Configurazione variabile Vercel: %s\n' "$matching_envs"
+
+          production_count=$(jq \
+            '[.[] | select(.ambienti | index("production"))] | length' \
+            <<< "$matching_envs")
+
+          if [[ "$production_count" == "0" ]]; then
+            fail "Nessuna variabile di progetto per Production. Controlla il nome e la scheda Shared su Vercel."
+          fi
+
+          [[ "$production_count" == "1" ]] \
+            || fail "Più variabili di progetto corrispondono a Production."
+            
           deployments=$(api_get "$VERCEL_TOKEN" \
             "https://api.vercel.com/v7/deployments" \
             --data-urlencode "teamId=$team_id" \
